@@ -6,87 +6,29 @@ Have you ever struggled to understand or organize your machine learning code aft
 
 It was developed to help users compare different experiments more easily and quickly understand model structures without manually reviewing every line of code.
 
-> **Note**
-> This application is designed to run locally.
-> Since no hosted version is currently available, please follow the instructions below to run it on your own machine.
+## 🐳 Run Locally with Docker Compose
 
----
-
-## 🚀 Getting Started
-
-This application uses **FastAPI (backend)** and **Streamlit (frontend)**.
-
-Follow the steps below to run the dashboard locally.
-
-### 1. Clone the Repository
+The `docker-local` branch runs the FastAPI backend, Streamlit dashboard, and Nginx proxy with Docker Compose. Install Docker Engine with the Compose plugin or use Docker Desktop. Python and the application dependencies are included in the containers.
 
 ```bash
-git clone https://github.com/goatyeon03/ML_Code_Insight.git
+git clone --branch docker-local https://github.com/goatyeon03/ML_Code_Insight.git
 cd ML_Code_Insight
+docker compose up --build -d
 ```
 
-### 2. Set Up the Environment
+Open the [dashboard](http://localhost:8501) and select **Register** to create an account. The [FastAPI docs](http://localhost:8000/docs) are also available locally. Anyone can clone the repository and run their own copy. This setup provides a local dashboard URL.
 
-> Python 3.11 or later is required.
-> We recommend creating a virtual environment before installing dependencies.
+### Optional Gemini Setup
+
+Model structure and common training settings can be analyzed without an API key. To enable Gemini features, copy `.env.example` to `.env` and set `GOOGLE_API_KEY` to a key from [Google AI Studio](https://aistudio.google.com/app/apikey). If the containers are already running, run `docker compose up -d` again to apply the setting.
+
+### Stop the App and Keep Your Data
 
 ```bash
-python3.11 -m venv venv
-source venv/bin/activate      # macOS/Linux
-venv\Scripts\activate         # Windows
+docker compose down
 ```
 
-Some features use the **Gemini API provided through Google AI Studio**.
-
-To enable these features, generate a free API key and configure it as an environment variable.
-
-**Generate an API key:**
-
-https://aistudio.google.com/app/apikey
-
-**Set the environment variable:**
-
-macOS / Linux:
-
-```bash
-export GOOGLE_API_KEY="YOUR_API_KEY"
-```
-
-Windows PowerShell:
-
-```powershell
-setx GOOGLE_API_KEY "YOUR_API_KEY"
-```
-
-### 3. Run the Backend (FastAPI)
-
-```bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-
-Access the FastAPI documentation at:
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-### 4. Run the Frontend (Streamlit)
-
-Open a new terminal, navigate to the repository root, activate the virtual environment, and run:
-
-```bash
-cd frontend
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-Access the Streamlit interface at:
-
-```text
-http://localhost:8501
-```
+Accounts, projects, and uploaded files are stored in the `app-data` Docker volume and persist after `docker compose down`. Use `docker compose down -v` only when you intend to remove the volume and its data.
 
 ---
 

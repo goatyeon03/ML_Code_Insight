@@ -2,81 +2,29 @@
 머신러닝 프로젝트가 끝난 뒤, 코드 파일의 내용이 잘 기억나지 않아 정리에 어려움을 겪진 않으셨나요?
 <br><br>이 프로그램은 <u>Pytorch 기반 머신러닝 코드 파일</u>을 자동 분석하여 **모델 구조**, **훈련 설정**, **파라미터 통계**, **결과 시각화** 등을 시각적으로 제공하는 도구입니다. 다양한 실험 코드를 보다 쉽게 비교하고, 모델 구조를 빠르게 이해할 수 있도록 돕기 위해 개발되었습니다.
 
-> **참고**
-> 이 프로그램은 로컬 실행을 전제로 설계되었습니다.
-> 별도의 배포 URL이 없으므로, 아래 안내에 따라 직접 실행해서 이용할 수 있습니다.
+## 🐳 Docker Compose로 로컬 실행
 
-<br>
+`docker-local` 브랜치는 FastAPI 백엔드, Streamlit 대시보드, Nginx 프록시를 Docker Compose로 실행할 수 있습니다. Docker Engine과 Compose 플러그인 또는 Docker Desktop이 필요합니다. 컨테이너에 실행 환경이 포함되어 있어 호스트에 Python을 따로 설치할 필요는 없습니다.
 
-## 🚀 로컬 실행 방법
-이 프로그램은 FastAPI(백엔드) + Streamlit(프론트엔드) 기반으로 동작합니다.
-아래 순서 그대로 수행하면 로컬 환경에서 사용할 수 있습니다.
-
-### 1) 저장소 클론
 ```bash
-git clone https://github.com/goatyeon03/ML_Code_Insight.git
+git clone --branch docker-local https://github.com/goatyeon03/ML_Code_Insight.git
 cd ML_Code_Insight
+docker compose up --build -d
 ```
 
-### 2) 실행 환경 세팅
-> Python 3.11 이상을 요구합니다.
-> 가상환경 생성 이후 실행해주세요.
+실행 후 [대시보드](http://localhost:8501)를 열고 **Register**에서 계정을 만드세요. [FastAPI 문서](http://localhost:8000/docs)도 로컬에서 확인할 수 있습니다. 다른 사람도 저장소를 복제해 각자 실행할 수 있으며, 이 설정은 공개 웹 서비스 URL을 제공하지 않습니다.
+
+### Gemini 설정 (선택)
+
+모델 구조와 주요 학습 설정은 API 키 없이도 분석할 수 있습니다. Gemini 기능을 사용하려면 `.env.example`을 `.env`로 복사하고 [Google AI Studio](https://aistudio.google.com/app/apikey)에서 발급한 키를 `GOOGLE_API_KEY`에 설정하세요. 컨테이너가 이미 실행 중이면 `docker compose up -d`를 다시 실행해 설정을 반영합니다.
+
+### 중지 및 데이터 보관
 
 ```bash
-python3.11 -m venv venv
-source venv/bin/activate      # macOS/Linux
-venv\Scripts\activate         # Windows
-```
-<br>
-
-*일부 기능은 Google AI Studio Gemini API를 사용합니다.<br>
-해당 기능을 사용하려면 아래 사이트에서 무료 API Key를 발급받아 환경 변수로 설정해야 합니다.
-
-<br>
-
-**API Key 발급:**
-<br>
-https://aistudio.google.com/app/apikey
-
-<br>
-
-**환경 변수 설정:**
-<br>
-macOS / Linux:
-```bash
-export GOOGLE_API_KEY="발급받은_API_키"
-```
-Windows PowerShell:
-```powershell
-setx GOOGLE_API_KEY "발급받은_API_키"
+docker compose down
 ```
 
-<br>
-
-### 3) 백엔드 실행 (FastAPI)
-
-```bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-FastAPI 문서 접속:
-```
-http://127.0.0.1:8000/docs
-```
-
-### 4) 프론트엔드 실행 (Streamlit)
-
-```bash
-cd frontend
-pip install -r requirements.txt
-streamlit run app.py
-```
-Streamlit UI:
-```
-http://localhost:8501
-```
-
+계정, 프로젝트, 업로드 파일은 Docker의 `app-data` 볼륨에 저장됩니다. `docker compose down`으로 앱을 내렸다 다시 실행해도 데이터는 유지됩니다. 데이터를 보관하려면 볼륨을 함께 삭제하는 `docker compose down -v`는 사용하지 마세요.
 
 ## 📌 핵심 기능 요약
 Pytorch Experiment Dashboard는 다음과 같은 분석 기능을 제공합니다:
