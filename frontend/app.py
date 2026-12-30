@@ -1,5 +1,5 @@
 import streamlit as st
-from utils.auth import ensure_session
+from utils.auth import ensure_session, logout
 from modules.manage_files import (
     render_project_sidebar,
     render_upload_section,
@@ -117,10 +117,7 @@ def render_sidebar():
     st.sidebar.header("👤 Account")
     st.sidebar.markdown(f"**{st.session_state['username']}** logged in.")
     if st.sidebar.button("Logout"):
-        from utils.auth import _clear_session
-        _clear_session()
-        st.session_state.clear()
-        st.rerun()
+        logout()
 
     st.sidebar.markdown("---")
 

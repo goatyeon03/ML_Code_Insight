@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser session</title>
+<script>
+"use strict";
+
+const storageKey = "ml-insight.browser-tab";
+let handledCommand;
+let lastValue;
+
+function send(type, fields = {}) {
+    window.parent.postMessage(
+        {isStreamlitMessage: true, type, ...fields},
+        window.location.origin,
+    );
+}
+
+function publish(value) {
+    const encoded = JSON.stringify(value);
+    if (encoded !== lastValue) {
+        lastValue = encoded;
+        send("streamlit:setComponentValue", {value, dataType: "json"});
+    }
+}
+
+async function request(path, body) {
+    const response = await fetch(path, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(typeof data.detail === "string" ? data.detail : "Session request failed.");
+    }
+    return response.json();
+}
+
+window.addEventListener("message", async (event) => {
+    if (event.source !== window.parent || event.origin !== window.location.origin ||
+        event.data?.type !== "streamlit:render") {
+        return;
+    }
+
+    const {command} = event.data.args;
+    try {
+        const storage = window.sessionStorage;
+        const tab = storage.getItem(storageKey);
+        if (!command) {
+            publish({tab});
+            return;
+        }
+        if (handledCommand === command.id) {
+            return;
+        }
+        handledCommand = command.id;
+
+        if (command.action === "login") {
+            const session = await request("/auth/exchange", {grant: command.grant, previous_tab: tab});
+            storage.setItem(storageKey, session.tab);
+        } else if (command.action === "logout") {
+            if (tab) {
+                await request("/auth/logout", {tab});
+            }
+            storage.removeItem(storageKey);
+        }
+        // The new Streamlit connection receives the updated HttpOnly cookie.
+        window.parent.location.reload();
+    } catch (error) {
+        publish({failed: command?.id ?? null, error: error.message});
+    }
+});
+
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 0});
+</script>
+</html>

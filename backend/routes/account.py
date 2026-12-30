@@ -74,6 +74,7 @@ async def delete_account(req: UserDeleteRequest):
         cur.execute("DELETE FROM projects WHERE id=?", (pid,))
 
     # 6) user 삭제
+    cur.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
     cur.execute("DELETE FROM users WHERE id=?", (user_id,))
 
     conn.commit()

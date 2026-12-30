@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+.venv
+venv
+env
+**/__pycache__
+**/*.pyc
+**/ml_insight.db*
+**/session_state.json
+backend/uploads
+photos

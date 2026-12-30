@@ -1,15 +1,59 @@
 import json
+from html import escape
 import pandas as pd
 import streamlit as st
 import plotly.express as px
 import requests
-import time
 import os
+from pathlib import Path
 
 from utils.db import get_conn
 from utils.file_ops import upload_result_api , API_URL
 from utils.match_utils import match_code_and_results
 
+UPLOAD_ROOT = Path(os.getenv("UPLOAD_ROOT", Path(__file__).resolve().parents[2] / "backend" / "uploads"))
+
+
+_TRAINING_FIELDS = ("epochs", "batch_size", "lr", "optimizer", "loss")
+
+
+def _training_values(values):
+    if not isinstance(values, dict):
+        return {}
+    cleaned = {
+        key: value for key, value in values.items()
+        if key != "model_class" and value not in (None, "", "null", [], {})
+    }
+    learning_rate = cleaned.pop("learning_rate", None)
+    if learning_rate is not None:
+        cleaned.setdefault("lr", learning_rate)
+    return cleaned
+
+
+def _training_tabs(saved, parsed):
+    saved = saved if isinstance(saved, dict) else {}
+    parsed = parsed if isinstance(parsed, dict) else {}
+    overall = _training_values(parsed.get("overall")) | _training_values(saved.get("overall"))
+    stages = saved.get("stages")
+    stages = stages if isinstance(stages, dict) else {}
+
+    tabs = {}
+    for stage, label in (("pretrain", "Pretrain"), ("train", "Train"), ("finetune", "Finetune")):
+        values = _training_values(stages.get(stage))
+        if values:
+            tabs[label] = values
+
+    if list(tabs) == ["Train"]:
+        tabs["Train"] = overall | tabs["Train"]
+    elif tabs:
+        stage_keys = {key for values in tabs.values() for key in values}
+        other_values = {key: value for key, value in overall.items() if key not in stage_keys}
+        if other_values:
+            tabs["Overall"] = other_values
+    elif overall:
+        tabs["Train"] = overall
+
+    return tabs
 
 
 def group_metrics(metric_names):
@@ -126,55 +170,21 @@ def render_project_dashboard(project_id: int, user_id: int):
         st.info("No code files in this project yet.")
         return
 
-    # id → filename
-    id2name = {fid: fname for fid, fname, _ in code_rows}
-
-    # 현재 선택된 파일
-    selected_id = st.session_state.get("selected_code_file", code_rows[0][0])
-    if selected_id not in id2name:
-        selected_id = code_rows[0][0]
-
-    labels = [id2name[fid] for fid in id2name]
-
     st.markdown("### ℹ️ Training Information per Code File")
-
-    selected_id = st.session_state.get("selected_code_file", code_rows[0][0])
-
-    selected_label = st.selectbox(
-        "Choose a code file",
-        labels,
-        key=f"code_select_{project_id}"
-    )
-
-    # id 역매칭
-    for _id, _name in id2name.items():
-        if _name == st.session_state[f"code_select_{project_id}"]:
-            selected_id = _id
-            break
-
-    if st.session_state.get("selected_code_file") != selected_id:
-        st.session_state["selected_code_file"] = selected_id
-        st.session_state["model_data"] = None
+    files_by_name = {filename: file_id for file_id, filename, _ in code_rows}
+    filename = st.selectbox("Choose a code file", list(files_by_name), key=f"code_select_{project_id}")
+    selected_id = files_by_name[filename]
+    file_path = UPLOAD_ROOT / "code" / filename
+    try:
+        file_stat = file_path.stat()
+        file_revision = (file_stat.st_size, file_stat.st_mtime_ns)
+    except FileNotFoundError:
+        file_revision = None
+    file_key = (selected_id, file_revision)
 
     # 선택된 summary_json 불러오기
     raw_summary = [sj for (fid, _, sj) in code_rows if fid == selected_id][0]
     summary = json.loads(raw_summary) if raw_summary else {}
-    training = summary.get("training", {})
-    model_info = summary.get("model", {})
-
-    stages = training.get("stages", {}) or {}
-    overall = training.get("overall", {}) or {}
-
-    # model_class_name = (
-    #     model_info.get("class_name")
-    #     or model_info.get("name")
-    #     or overall.get("model_class")
-    #     or stages.get("train", {}).get("model_class")
-    #     or stages.get("finetune", {}).get("model_class")
-    #     or stages.get("pretrain", {}).get("model_class")
-    # )
-
-
 
     # =========================================================
     # 2) Upper Layout: Left = Model Structure / Right = Params
@@ -189,16 +199,17 @@ def render_project_dashboard(project_id: int, user_id: int):
 
         model_data = st.session_state.get("model_data")
 
-        if (st.session_state.get("selected_file_changed", False)) or (model_data is None):
+        if st.session_state.get("model_data_key") != file_key or model_data is None:
             try:
                 resp = requests.get(
                     f"{API_URL}/model_blocks",
-                    params={"filename": id2name[selected_id]},
+                    params={"filename": filename},
                     timeout=20,
                 )
+                resp.raise_for_status()
                 model_data = resp.json()
                 st.session_state["model_data"] = model_data
-                st.session_state["selected_file_changed"] = False
+                st.session_state["model_data_key"] = file_key
             except Exception as e:
                 st.error(f"Model parsing failed: {e}")
                 model_data = None
@@ -227,66 +238,40 @@ def render_project_dashboard(project_id: int, user_id: int):
 
 
     def show_param(key, value):
-            st.markdown(
-                f"""
-                <div style="display: flex; justify-content: space-between; padding:6px 12px; 
-                            border: 1px solid #eee; border-radius:6px; margin-bottom:6px;">
-                    <strong>{key}</strong>
-                    <span>{value}</span>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-    
+        st.markdown(
+            f"""
+            <div style="display: flex; justify-content: space-between; padding:6px 12px;
+                        border: 1px solid #eee; border-radius:6px; margin-bottom:6px;">
+                <strong>{escape(str(key))}</strong>
+                <span>{escape(str(value))}</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     # -------------------------
     # (오른쪽) Model + Training Parameters (Stage-aware)
     # -------------------------
     with col_right:
         st.markdown("#### ⚙️ Training Parameters (It takes time to compute)")
 
-        training = summary.get("training", {})
-        stages = training.get("stages", {})
-        # overall = training.get("overall", {})
-
         # ---------------------------------------------------------
         # PARAM COUNT (multi-module) — CACHED VERSION
         # ---------------------------------------------------------
 
-        trainable_modules = summary.get("model", {}).get("trainable_modules", {})
-
-        # 파일 path 기반 캐시 key 생성 (파일 overwrite 시 자동 갱신)
-        file_path = os.path.join("backend/uploads/code", id2name[selected_id])
-        file_size = os.path.getsize(file_path)
-        file_key = f"{selected_id}-{file_size}"
-
         # 캐시에 없다면 계산 실행
         if file_key not in st.session_state["param_cache"]:
 
-            if trainable_modules:
-                try:
-                    resp = requests.post(
-                        f"{API_URL}/param_count_multi",
-                        data={
-                            "filename": id2name[selected_id],
-                            "modules_json": json.dumps(trainable_modules),
-                        },
-                        timeout=30,
-                    )
-
-                    st.session_state["param_cache"][file_key] = resp.json()
-
-                except Exception as e:
-                    st.session_state["param_cache"][file_key] = {
-                        "error": f"param_count_multi request failed: {e}",
-                        "total": None,
-                        "breakdown": {},
-                    }
-            else:
-                st.session_state["param_cache"][file_key] = {
-                    "error": "No trainable_modules found.",
-                    "total": None,
-                    "breakdown": {},
-                }
+            try:
+                response = requests.post(
+                    f"{API_URL}/param_count_multi",
+                    data={"filename": filename},
+                    timeout=20,
+                )
+                response.raise_for_status()
+                st.session_state["param_cache"][file_key] = response.json()
+            except requests.RequestException as exc:
+                st.session_state["param_cache"][file_key] = {"error": str(exc)}
 
         # 항상 캐시에서 읽기
         param_result = st.session_state["param_cache"][file_key]
@@ -326,7 +311,7 @@ def render_project_dashboard(project_id: int, user_id: int):
 
                     elif status == "failed":
                         # instantiation 실패
-                        st.markdown(f"✖ **{cls_name}** — failed to instantiate")
+                        st.markdown(f"✖ **{cls_name}** — count unavailable")
 
                     else:
                         # 기타 예외 케이스 (거의 없지만 안전하게 처리)
@@ -349,10 +334,11 @@ def render_project_dashboard(project_id: int, user_id: int):
             ):
                 try:
                     resp = requests.post(
-                        f"{API_URL}/param_count_enhanced",
-                        data={"filename": id2name[selected_id]},
+                        f"{API_URL}/estimate_params_llm",
+                        data={"filename": filename},
                         timeout=30,
                     )
+                    resp.raise_for_status()
                     data = resp.json()
                     llm_total = data.get("estimated")
                     llm_reason = data.get("reasoning")
@@ -370,56 +356,18 @@ def render_project_dashboard(project_id: int, user_id: int):
 
 
 
-        def has_meaningful_values(stage_dict):
-            if not stage_dict:
-                return False
-            # 값이 None이 아닌 항목이 하나라도 있으면 의미 있음
-            return any(v not in (None, "null") for v in stage_dict.values())
-
-        stages = summary.get("training", {}).get("stages", {})
-
-        # 표시할 탭 목록 구성
-        tab_labels = []
-        tab_contents = []
-
-        if has_meaningful_values(stages.get("pretrain", {})):
-            tab_labels.append("Pretrain")
-            tab_contents.append(stages.get("pretrain"))
-
-        if has_meaningful_values(stages.get("train", {})):
-            tab_labels.append("Train")
-            tab_contents.append(stages.get("train"))
-
-        if has_meaningful_values(stages.get("finetune", {})):
-            tab_labels.append("Finetune")
-            tab_contents.append(stages.get("finetune"))
-
-        # 탭 생성 (동적)
-        tabs = st.tabs(tab_labels)
-
-        def render_stage(stage_dict):
-            if not stage_dict:
-                st.info("No parameters detected for this stage.")
-                return
-
-            for key, val in stage_dict.items():
-                st.markdown(
-                    f"""
-                    <div style="display: flex; justify-content: space-between; padding:6px 12px;
-                                border: 1px solid #eee; border-radius:6px; margin-bottom:6px;">
-                        <strong>{key}</strong>
-                        <span>{val}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-        # 각 탭에 내용 렌더링
-        for tab, content in zip(tabs, tab_contents):
-            with tab:
-                render_stage(content)
-        
-
+        training_tabs = _training_tabs(summary.get("training"), (model_data or {}).get("training"))
+        if training_tabs:
+            tabs = st.tabs(list(training_tabs))
+            for tab, parameters in zip(tabs, training_tabs.values()):
+                with tab:
+                    for key in _TRAINING_FIELDS:
+                        show_param(key, parameters.get(key, "—"))
+                    for key, value in parameters.items():
+                        if key not in _TRAINING_FIELDS:
+                            show_param(key, value)
+        else:
+            st.info("No training parameters detected in this file.")
 
     st.markdown("---")
 
@@ -472,30 +420,18 @@ def render_project_dashboard(project_id: int, user_id: int):
         st.session_state.pop(last_files_key, None)
 
     if uploads:
-        # 현재 선택된 파일 이름 목록 (정렬해서 순서 영향 제거)
-        current_files = tuple(sorted(f.name for f in uploads))
-        prev_files = st.session_state.get(last_files_key)
-
-        # 이전에 처리한 적 없는 새로운 조합일 때만 업로드 처리
-        if current_files != prev_files:
-            for rf in uploads:
-                msg = st.empty()
-                msg.write(f"⏳ Uploading `{rf.name}` ...")
-
-                res = upload_result_api(user_id, project_id, rf)
-                if "error" in res:
-                    msg.error(f"Upload failed: {res['error']}")
+        current_files = tuple(file.file_id for file in uploads)
+        if current_files != st.session_state.get(last_files_key):
+            for result_file in uploads:
+                try:
+                    upload_result_api(user_id, project_id, result_file)
+                except requests.HTTPError as exc:
+                    st.error(f"{result_file.name}: {exc.response.text}")
+                except requests.RequestException as exc:
+                    st.error(f"{result_file.name}: {exc}")
                 else:
-                    msg.success(f"Uploaded `{rf.name}`")
-                time.sleep(0.4)
-                msg.empty()
-
-            # 이번 조합은 처리 완료로 기록
+                    st.success(f"Uploaded `{result_file.name}`")
             st.session_state[last_files_key] = current_files
-
-            # DB 갱신 후 다시 렌더링
-            time.sleep(0.3)
-            st.rerun()
 
     # ---- 1. 코드/결과 파일 목록 가져오기 ----
     conn = get_conn()
@@ -516,6 +452,7 @@ def render_project_dashboard(project_id: int, user_id: int):
 
     code_files = df_codes["filename"].tolist()
     result_files = df_results["filename"].tolist()
+    conn.close()
 
     def normalize_prefix(name: str):
         base = name.rsplit(".", 1)[0]
@@ -540,7 +477,7 @@ def render_project_dashboard(project_id: int, user_id: int):
     # conn 새로 열기 (절대 기존 conn 재사용 금지)
     conn2 = get_conn()
     df_results = pd.read_sql("""
-        SELECT f.id, f.filename, f.preview_json
+        SELECT DISTINCT f.id, f.filename, f.preview_json, f.summary_json
         FROM files f
         JOIN project_files pf ON pf.file_id = f.id
         WHERE pf.project_id=? AND f.user_id=? AND f.filetype='result'
@@ -562,11 +499,33 @@ def render_project_dashboard(project_id: int, user_id: int):
                 st.markdown(f"#### 📄 {rname}")
 
                 row = df_results[df_results["filename"] == rname].iloc[0]
-                preview = json.loads(row["preview_json"])
-                df = pd.DataFrame(preview) if isinstance(preview, list) else pd.DataFrame([preview])
+                try:
+                    raw = row["preview_json"] or row["summary_json"]
+                    preview = json.loads(raw) if raw else None
+                    if isinstance(preview, dict) and isinstance(preview.get("metrics"), (list, dict)):
+                        preview = preview["metrics"]
+                    records = [preview] if isinstance(preview, dict) else preview
+                    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+                        raise ValueError("Expected rows of metrics.")
+                    df = pd.DataFrame(records)
+                except (TypeError, ValueError):
+                    st.warning("Could not read metric rows from this result file.")
+                    continue
 
-                metric_cols = [c for c in df.columns 
-                            if c.lower() not in ["epoch", "step", "iteration"]]
+                progress_columns = ("epoch", "step", "iteration")
+                axis = next((column for column in progress_columns if column in df), None)
+                metric_cols = [
+                    column for column in df.select_dtypes(include="number").columns
+                    if column not in progress_columns
+                ]
+                if not metric_cols:
+                    st.info("No numeric metrics found in this result file.")
+                    continue
+                if axis is None:
+                    axis = "record"
+                    while axis in df:
+                        axis = "_" + axis
+                    df[axis] = range(1, len(df) + 1)
 
                 # metric 그룹화
                 groups = group_metrics(metric_cols)
@@ -583,19 +542,19 @@ def render_project_dashboard(project_id: int, user_id: int):
                     
                     # ACC
                     if acc_cols:
-                        dfa = df[["epoch"] + acc_cols]
-                        melt = dfa.melt("epoch", acc_cols, "Metric", "Value")
-                        fig = px.line(melt, x="epoch", y="Value", color="Metric",
+                        dfa = df[[axis] + acc_cols]
+                        melt = dfa.melt(axis, acc_cols, "Metric", "Value")
+                        fig = px.line(melt, x=axis, y="Value", color="Metric",
                                     markers=True, title="Accuracy")
-                        st.plotly_chart(fig, use_container_width=True)
+                        st.plotly_chart(fig, use_container_width=True, key=f"result_{row['id']}_accuracy")
 
                     # F1
                     if f1_cols:
-                        dff = df[["epoch"] + f1_cols]
-                        melt = dff.melt("epoch", f1_cols, "Metric", "Value")
-                        fig = px.line(melt, x="epoch", y="Value", color="Metric",
+                        dff = df[[axis] + f1_cols]
+                        melt = dff.melt(axis, f1_cols, "Metric", "Value")
+                        fig = px.line(melt, x=axis, y="Value", color="Metric",
                                     markers=True, title="F1 Score")
-                        st.plotly_chart(fig, use_container_width=True)
+                        st.plotly_chart(fig, use_container_width=True, key=f"result_{row['id']}_f1")
 
                     if not acc_cols and not f1_cols:
                         st.info("No classification metrics found.")
@@ -614,13 +573,13 @@ def render_project_dashboard(project_id: int, user_id: int):
                     ]
 
                     if selected:
-                        dfx = df[["epoch"] + selected]
-                        melt = dfx.melt("epoch", selected, "Metric", "Value")
+                        dfx = df[[axis] + selected]
+                        melt = dfx.melt(axis, selected, "Metric", "Value")
                         fig = px.line(
-                            melt, x="epoch", y="Value", color="Metric", markers=True,
+                            melt, x=axis, y="Value", color="Metric", markers=True,
                             title="Loss"
                         )
-                        st.plotly_chart(fig, use_container_width=True)
+                        st.plotly_chart(fig, use_container_width=True, key=f"result_{row['id']}_loss")
                     else:
                         st.info("No train/val loss metrics found.")
 
@@ -650,14 +609,14 @@ def render_project_dashboard(project_id: int, user_id: int):
                         if not selected:
                             continue
 
-                        dfx = df[["epoch"] + selected]
-                        melt = dfx.melt("epoch", selected, "Metric", "Value")
+                        dfx = df[[axis] + selected]
+                        melt = dfx.melt(axis, selected, "Metric", "Value")
 
                         fig = px.line(
-                            melt, x="epoch", y="Value", color="Metric", markers=True,
+                            melt, x=axis, y="Value", color="Metric", markers=True,
                             title=f"{metric_name.upper()} (train + val)"
                         )
-                        st.plotly_chart(fig, use_container_width=True)
+                        st.plotly_chart(fig, use_container_width=True, key=f"result_{row['id']}_{metric_name}")
 
                         drew_any_graph = True
 
@@ -669,11 +628,11 @@ def render_project_dashboard(project_id: int, user_id: int):
                 # ------------------------------------
                 with tabs[3]:
                     if groups["other"]:
-                        dfo = df[["epoch"] + groups["other"]]
-                        melt = dfo.melt("epoch", groups["other"], "Metric", "Value")
-                        fig = px.line(melt, x="epoch", y="Value", color="Metric",
+                        dfo = df[[axis] + groups["other"]]
+                        melt = dfo.melt(axis, groups["other"], "Metric", "Value")
+                        fig = px.line(melt, x=axis, y="Value", color="Metric",
                                     markers=True, title="Other Metrics")
-                        st.plotly_chart(fig, use_container_width=True)
+                        st.plotly_chart(fig, use_container_width=True, key=f"result_{row['id']}_other")
                     else:
                         st.info("No other metrics.")
 
@@ -684,6 +643,8 @@ def render_project_dashboard(project_id: int, user_id: int):
                 final_row = df.iloc[-1]
 
                 for m in metric_cols:
+                    if pd.isna(final_row[m]):
+                        continue
                     metric_records.append({
                         "Code File": code_name,
                         "Result File": rname,

@@ -11,6 +11,7 @@ def render_account_delete_modal():
     colA, colB = box.columns([1, 1])
 
     if colA.button("Yes", key="confirm_account_delete"):
+        from utils.auth import logout
         from utils.file_ops import delete_account_api
         user_id = st.session_state["user_id"]
 
@@ -19,13 +20,7 @@ def render_account_delete_modal():
         if "error" in res:
             st.sidebar.error(f"Failed: {res['error']}")
         else:
-            st.sidebar.success("Account deleted successfully!")
-
-        # 세션 초기화 후 로그인 화면으로 이동
-        from utils.auth import _clear_session
-        _clear_session()
-        st.session_state.clear()
-        st.rerun()
+            logout()
 
     if colB.button("Cancel", key="cancel_account_delete"):
         st.session_state["pending_account_delete"] = None

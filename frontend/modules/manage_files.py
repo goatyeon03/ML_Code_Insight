@@ -186,8 +186,9 @@ def render_upload_section(user_id):
 
         # === CASE A: 중복 아님 → 즉시 업로드 ===
         if uploaded_norm not in existing_norm:
-            _perform_upload(user_id, project_id, f, base_key)
-            st.rerun()
+            if _perform_upload(user_id, project_id, f):
+                st.rerun()
+            return
 
         # === CASE B: 중복 → 모달 표시 준비 ===
         st.session_state["pending_overwrite"] = uploaded_name
@@ -211,9 +212,9 @@ def render_upload_section(user_id):
 
         # === 1) OVERWRITE ===
         if box.button("Overwrite", key="overwrite_yes"):
-            _perform_upload(user_id, project_id, fobj, base_key)
-            _clear_pending()
-            st.rerun()
+            if _perform_upload(user_id, project_id, fobj):
+                _clear_pending()
+                st.rerun()
 
         # === 2) COMPARE & AUTO VERSIONING ===
         if box.button("Compare & Save New Version", key="overwrite_compare"):
@@ -254,33 +255,16 @@ def _clear_pending():
     st.session_state["existing_file_list"] = None
 
 
-from io import BytesIO
-
-def _perform_upload(user_id, project_id, f, base_key):
-    msg = st.sidebar.empty()
-    msg.write(f"⏳ Uploading `{f.name}`...")
-
-    # --- 파일 내용을 안전하게 추출 (포인터 소모 안 함) ---
-    content = f.getbuffer().tobytes()
-
-    # --- FastAPI 요청 ---
-    files = {"file": (f.name, BytesIO(content), "text/plain")}
-    data = {"user_id": user_id, "project_id": project_id}
-
-    resp = requests.post(
-        f"{API_URL}/upload_code",
-        data=data,
-        files=files,
-        timeout=30,
-    )
-
-    if resp.status_code != 200:
-        msg.error(f"❌ Upload failed: {resp.text}")
-    else:
-        msg.success(f"✅ Uploaded `{f.name}`")
-
-    st.session_state["uploader_key"] = base_key + "_reset_" + str(time.time())
-
+def _perform_upload(user_id, project_id, file):
+    try:
+        upload_code_api(user_id, project_id, file)
+    except requests.HTTPError as exc:
+        st.sidebar.error(f"Upload failed for `{file.name}`. {exc.response.text}")
+        return False
+    except requests.RequestException as exc:
+        st.sidebar.error(f"Upload failed for `{file.name}`. {exc}")
+        return False
+    return True
 
 
 # ----------------------------------------------------------
@@ -308,27 +292,11 @@ def render_project_files(project_id, user_id):
     # --------------------------------------------
     # 파일 리스트를 체크박스 형태로 렌더링
     # --------------------------------------------
-    if "selected_files" not in st.session_state:
-        st.session_state.selected_files = set()
-
-    selected_files = st.session_state.selected_files
-    file_map = {}   # fid → fname
-
-    for fid, fname in rows:
-        file_map[fid] = fname
-
-        checked = st.sidebar.checkbox(fname, key=f"chk_{fid}")
-
-        # 체크 상태를 session_state에 반영
-        if checked:
-            selected_files.add(fid)
-        else:
-            selected_files.discard(fid)
-
-    # 업데이트 반영
-    st.session_state.selected_files = selected_files
-    selected_files = set(st.session_state.selected_files)
-
+    selected_files = [
+        fid for fid, filename in rows
+        if st.sidebar.checkbox(filename, key=f"chk_{project_id}_{fid}")
+    ]
+    pending_key = f"pending_file_delete_{project_id}"
 
     # --------------------------------------------
     # 삭제 버튼 렌더링
@@ -336,7 +304,7 @@ def render_project_files(project_id, user_id):
     if selected_files:
         if st.sidebar.button("🗑 Delete Selected Files", use_container_width=True):
             st.sidebar.caption("*Select files to delete.")
-            st.session_state.pending_delete_multiple = list(selected_files)
+            st.session_state[pending_key] = selected_files
     else:
         st.sidebar.button("🗑 Delete Selected Files", disabled=True, use_container_width=True)
         st.sidebar.caption("*Select files to delete.")
@@ -346,28 +314,35 @@ def render_project_files(project_id, user_id):
     # --------------------------------------------
     # 삭제 모달
     # --------------------------------------------
-    if st.session_state.get("pending_delete_multiple"):
-        to_delete = st.session_state["pending_delete_multiple"]
+    if st.session_state.get(pending_key):
+        to_delete = st.session_state[pending_key]
 
         box = st.sidebar.container()
         box.markdown("### ⚠️ Delete Selected Files")
-        box.error("Are you sure you want to delete the selected files?")
+        box.error("Remove the selected files from this project?")
 
         colA, colB = box.columns(2, gap="small")
 
         if colA.button("Yes", key="confirm_multi_delete"):
+            failures = []
             for fid in to_delete:
-                delete_file_api(user_id, fid)
+                try:
+                    delete_file_api(user_id, project_id, fid)
+                except requests.RequestException as exc:
+                    failures.append(str(exc))
+            if failures:
+                st.sidebar.error("Could not delete some files. " + " ".join(failures))
+                st.session_state.pop(pending_key, None)
+                return
 
-            st.sidebar.success("Selected files deleted!")
+            st.sidebar.success("Selected files removed from this project.")
 
             # 상태 초기화
-            st.session_state.pending_delete_multiple = None
-            st.session_state.selected_files = set()
+            st.session_state.pop(pending_key, None)
             st.rerun()
 
         if colB.button("Cancel", key="cancel_multi_delete"):
-            st.session_state.pending_delete_multiple = None
+            st.session_state.pop(pending_key, None)
             st.rerun()
 
 

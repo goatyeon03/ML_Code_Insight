@@ -40,6 +40,15 @@ def init_db():
         );
         """)
 
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            tab TEXT,
+            expires_at INTEGER NOT NULL
+        );
+        """)
+
         # files 테이블
         cur.execute("""
         CREATE TABLE IF NOT EXISTS files (

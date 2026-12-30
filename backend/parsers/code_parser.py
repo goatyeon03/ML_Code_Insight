@@ -1,4 +1,5 @@
 import ast
+import math
 import re
 
 from backend.parsers.module_collector import collect_trainable_modules
@@ -38,6 +39,24 @@ def extract_model_classes(text):
     return final
 
 
+_SETTING_NAMES = {
+    "epochs": ("epochs", "num_epochs", "n_epochs", "train_epochs", "max_epochs"),
+    "lr": ("lr", "learning_rate", "learn_rate"),
+    "batch_size": ("batch_size", "train_batch_size", "bs"),
+    "device": ("device",),
+}
+_OPTIMIZERS = {
+    "Adadelta", "Adagrad", "Adam", "AdamW", "Adamax", "ASGD", "LBFGS",
+    "NAdam", "RAdam", "RMSprop", "Rprop", "SGD", "SparseAdam",
+}
+_LOSSES = {
+    "BCELoss", "BCEWithLogitsLoss", "CrossEntropyLoss", "CTCLoss", "HuberLoss",
+    "KLDivLoss", "L1Loss", "MSELoss", "NLLLoss", "SmoothL1Loss",
+    "binary_cross_entropy", "binary_cross_entropy_with_logits", "cross_entropy",
+    "huber_loss", "l1_loss", "mse_loss", "nll_loss", "smooth_l1_loss",
+}
+
+
 class MLCodeParser(ast.NodeVisitor):
     """
     AST는 '값' + '학습 흐름 단서(training flow signals)'를 추출한다.
@@ -68,7 +87,8 @@ class MLCodeParser(ast.NodeVisitor):
         }
 
         self.variables = {}
-        self.current_loop_vars = []   # for detecting training loop
+        self.declared_settings = {}
+        self.data_loader_batch_size = None
 
     # ---------------------------------------------------------
     # Utility
@@ -78,8 +98,12 @@ class MLCodeParser(ast.NodeVisitor):
             return value.value
         if isinstance(value, ast.Name):
             return self.variables.get(value.id)
-        if isinstance(value, (int, float, str)):
-            return value
+        if isinstance(value, ast.Call) and self._call_name(value) == "device" and value.args:
+            return self._resolve(value.args[0])
+        if isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub)):
+            left, right = self._resolve(value.left), self._resolve(value.right)
+            if type(left) is int and type(right) is int:
+                return left + right if isinstance(value.op, ast.Add) else left - right
         return None
     
     def visit_ClassDef(self, node):
@@ -111,94 +135,86 @@ class MLCodeParser(ast.NodeVisitor):
 
 
 
-    # ---------------------------------------------------------
-    # Variable assignment
-    # ---------------------------------------------------------
+    def _record_assignment(self, target, value):
+        if not isinstance(target, ast.Name):
+            return
+        resolved = self._resolve(value)
+        self.variables[target.id] = resolved
+        for setting, names in _SETTING_NAMES.items():
+            if target.id.lower() not in names:
+                continue
+            if setting == "device" and isinstance(resolved, str):
+                self.declared_settings[setting] = resolved
+            elif setting in ("epochs", "batch_size") and type(resolved) is int:
+                self.declared_settings[setting] = resolved
+            elif setting == "lr" and (type(resolved) is int or (type(resolved) is float and math.isfinite(resolved))):
+                self.declared_settings[setting] = resolved
+
     def visit_Assign(self, node):
-        value = None
+        for target in node.targets:
+            self._record_assignment(target, node.value)
 
-        # 기존 device 변수 처리
-        if isinstance(node.value, ast.Constant):
-            value = node.value.value
-        elif isinstance(node.value, ast.Name):
-            value = self.variables.get(node.value.id)
-        elif isinstance(node.value, ast.Call):
-            if isinstance(node.value.func, ast.Attribute):
-                if node.value.func.attr == "device":
-                    if node.value.args:
-                        value = self._resolve(node.value.args[0])
-
-        # 모델 할당 여부 출력
         if isinstance(node.value, ast.Call):
-            try:
-                call_repr = ast.unparse(node.value)
-                # print(f"[DEBUG] Assign Call: {call_repr}")
-            except:
-                pass
-        
-        LOSS_CLASSES = {
-            "CrossEntropyLoss",
-            "MSELoss",
-            "L1Loss",
-            "SmoothL1Loss",
-        }
-
-        OPTIMIZER_CLASSES = {
-            "Adam", "AdamW", "SGD", "RMSprop"
-        }
-
-
-        # 모델 생성 감지 (Name 기반)
-        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-
-            class_name = node.value.func.id
-
-            # Loss / Optimizer 는 model class 로 취급하면 안됨
-            if class_name in LOSS_CLASSES:
-                return
-            if class_name in OPTIMIZER_CLASSES:
-                return
-
-            # print(f"[DEBUG] Model instantiation detected (Name): {class_name}")
-            self.summary["model"]["name"] = class_name
-
-
-        # 모델 생성 감지 (Attribute 기반)
-        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
-
-            class_name = node.value.func.attr
-
-            if class_name in LOSS_CLASSES:
-                return
-            if class_name in OPTIMIZER_CLASSES:
-                return
-
-            # print(f"[DEBUG] Model instantiation detected (Attribute): {class_name}")
-            self.summary["model"]["name"] = class_name
-        
-
+            name = self._call_name(node.value)
+            if name and name not in _LOSSES and name not in _OPTIMIZERS:
+                self.summary["model"]["name"] = name
         self.generic_visit(node)
 
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self._record_assignment(node.target, node.value)
+        self.generic_visit(node)
 
-    # ---------------------------------------------------------
-    # Call detection: optimizer, loss, backward, step, load weights
-    # ---------------------------------------------------------
+    def visit_FunctionDef(self, node):
+        outer_variables = self.variables
+        positional_args = node.args.posonlyargs + node.args.args
+        defaults = {
+            argument.arg: self._resolve(default)
+            for argument, default in zip(reversed(positional_args), reversed(node.args.defaults))
+        }
+        defaults.update(
+            (argument.arg, self._resolve(default))
+            for argument, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
+        )
+        self.variables = {
+            **outer_variables,
+            **{argument.arg: defaults.get(argument.arg) for argument in positional_args + node.args.kwonlyargs},
+        }
+        try:
+            for statement in node.body:
+                self.visit(statement)
+        finally:
+            self.variables = outer_variables
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    @staticmethod
+    def _call_name(node):
+        if isinstance(node.func, ast.Name):
+            return node.func.id
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        return None
+
     def visit_Call(self, node):
-        # ---------- Optimizer detection ----------
-        try:
-            if isinstance(node.func, ast.Attribute):
-                if node.func.attr in ["Adam", "AdamW", "SGD", "RMSprop"]:
-                    self.summary["training"]["overall"]["optimizer"] = node.func.attr
-        except:
-            pass
+        name = self._call_name(node)
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+        overall = self.summary["training"]["overall"]
 
-        # ---------- Loss detection ----------
-        try:
-            if isinstance(node.func, ast.Name):
-                if node.func.id in ["CrossEntropyLoss", "MSELoss", "L1Loss", "SmoothL1Loss"]:
-                    self.summary["training"]["overall"]["loss"] = node.func.id
-        except:
-            pass
+        if name in _OPTIMIZERS:
+            overall["optimizer"] = name
+            # Most optimizers accept the learning rate immediately after parameters.
+            lr = self._resolve(keywords.get("lr", node.args[1] if len(node.args) > 1 else None))
+            if type(lr) is int or (type(lr) is float and math.isfinite(lr)):
+                overall["lr"] = lr
+        elif name in _LOSSES:
+            overall["loss"] = name
+        elif name == "DataLoader":
+            batch_size = self._resolve(
+                keywords.get("batch_size", node.args[1] if len(node.args) > 1 else None)
+            )
+            if type(batch_size) is int and self.data_loader_batch_size is None:
+                self.data_loader_batch_size = batch_size
 
         # ---------- backward() detection ----------
         try:
@@ -239,63 +255,36 @@ class MLCodeParser(ast.NodeVisitor):
 
         self.generic_visit(node)
 
-    # ---------------------------------------------------------
-    # For loop detection (training loop)
-    # ---------------------------------------------------------
     def visit_For(self, node):
-        # Detect loops over range(EPOCHS)
-        is_training_loop = False
-
-        if isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name):
-            if node.iter.func.id == "range":
-                is_training_loop = True
-                # Try extracting epoch variable
-                if isinstance(node.target, ast.Name):
-                    self.summary["training_flow"]["loop_epoch_var"] = node.target.id
-
-        if is_training_loop:
-            self.summary["training_flow"]["has_training_loop"] = True
-
+        if isinstance(node.iter, ast.Call) and self._call_name(node.iter) == "range":
+            target_name = node.target.id.lower() if isinstance(node.target, ast.Name) else ""
+            epoch_names = _SETTING_NAMES["epochs"]
+            uses_epoch_setting = any(
+                isinstance(arg, ast.Name) and arg.id.lower() in epoch_names
+                for arg in ast.walk(node.iter)
+            )
+            if target_name in ("epoch", "epoch_idx", "epoch_index") or uses_epoch_setting:
+                flow = self.summary["training_flow"]
+                flow["has_training_loop"] = True
+                flow["loop_epoch_var"] = target_name or None
+                bounds = [self._resolve(arg) for arg in node.iter.args]
+                if 1 <= len(bounds) <= 3 and all(type(value) is int for value in bounds):
+                    try:
+                        self.summary["training"]["overall"]["epochs"] = len(range(*bounds))
+                    except (ValueError, OverflowError):
+                        pass
         self.generic_visit(node)
-    
-    
 
-
-    # ---------------------------------------------------------
-    # Finalize: extract patterns like lr, batch, epochs, device
-    # ---------------------------------------------------------
-    def finalize(self):
-        # print("[DEBUG] FINALIZING VARIABLES:")
-        for k, v in self.variables.items():
-            print(f"  {k} = {v}")
-
+    def analyze_training(self, src):
+        self.visit(ast.parse(src))
         overall = self.summary["training"]["overall"]
+        for key, value in self.declared_settings.items():
+            overall.setdefault(key, value)
+        if self.data_loader_batch_size is not None:
+            overall.setdefault("batch_size", self.data_loader_batch_size)
 
-        # epochs
-        for k, v in self.variables.items():
-            if "epoch" in k.lower():
-                overall["epochs"] = v
-
-        # lr
-        for k, v in self.variables.items():
-            if "lr" in k.lower() or "learning_rate" in k.lower():
-                overall["learning_rate"] = v
-
-        # batch
-        for k, v in self.variables.items():
-            if "batch" in k.lower() or "bs" in k.lower():
-                overall["batch_size"] = v
-
-        # device
-        for k, v in self.variables.items():
-            if "device" in k.lower():
-                overall["device"] = v
-
-
-    # ---------------------------------------------------------
     def parse(self, src):
-        tree = ast.parse(src)
-        self.visit(tree)
+        self.analyze_training(src)
 
         debug_logs = []
 

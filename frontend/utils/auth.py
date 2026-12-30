@@ -1,84 +1,98 @@
-# utils/auth.py
+from contextlib import closing
+import hashlib
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+
+import requests
 import streamlit as st
-import hashlib, json, os
+import streamlit.components.v1 as components
+
 from utils.db import get_conn
-
-SESSION_FILE = "session_state.json"
-
-
-def _hash_password(pw: str) -> str:
-    return hashlib.sha256(pw.encode()).hexdigest()
+from utils.file_ops import API_URL
 
 
-def _verify_password(pw: str, h: str) -> bool:
-    return _hash_password(pw) == h
-
-
-def _save_session(user_id: int, username: str):
-    with open(SESSION_FILE, "w") as f:
-        json.dump({"user_id": user_id, "username": username}, f)
-
-
-def _load_session():
-    if os.path.exists(SESSION_FILE):
-        try:
-            data = json.load(open(SESSION_FILE))
-            return data.get("user_id"), data.get("username")
-        except Exception:
-            return None, None
-    return None, None
-
-
-def _clear_session():
-    if os.path.exists(SESSION_FILE):
-        os.remove(SESSION_FILE)
+_browser_session = components.declare_component(
+    "browser_session", path=str(Path(__file__).resolve().parents[1] / "components" / "browser_session")
+)
+_COOKIE_PREFIX = "ml_insight_session_"
+_TAB_PATTERN = re.compile(r"[A-Za-z0-9_-]{32}")
 
 
 def ensure_session():
-    # 1) 세션 파일 로드
-    if "user_id" not in st.session_state:
-        uid, uname = _load_session()
-        if uid:
-            st.session_state["user_id"] = uid
-            st.session_state["username"] = uname
+    command = st.session_state.get("_auth_command")
+    browser = _browser_session(command=command, default=None, key="browser_session")
+    if command:
+        if browser and browser.get("failed") == command["id"]:
+            st.session_state.pop("_auth_command")
+            st.session_state["_auth_error"] = browser["error"]
+            st.rerun()
+        st.stop()
+    if browser is None:
+        st.stop()
 
-    # 2) 로그인 되어 있으면 그냥 return
-    if st.session_state.get("user_id"):
+    if error := st.session_state.pop("_auth_error", None):
+        st.sidebar.error(error)
+    if browser.get("error") and browser.get("failed") is None:
+        st.error("Browser session storage is unavailable. Enable it to sign in.")
+        st.stop()
+
+    st.session_state["user_id"] = None
+    st.session_state.pop("username", None)
+    tab = browser.get("tab")
+    if not isinstance(tab, str) or not _TAB_PATTERN.fullmatch(tab):
         return
 
-    # 3) 로그인 UI는 여기서 렌더링되지 않음
-    #    대신 render_sidebar()에서 UI를 렌더링하게 됨
-    st.session_state["user_id"] = None
+    token = st.context.cookies.get(_COOKIE_PREFIX + tab)
+    if not token:
+        return
+
+    try:
+        response = requests.post(f"{API_URL}/auth/session", json={"tab": tab, "token": token}, timeout=5)
+        if response.status_code in (401, 422):
+            return
+        response.raise_for_status()
+    except requests.RequestException:
+        st.error("Could not verify the login session. Reload to try again.")
+        st.stop()
+
+    session = response.json()
+    st.session_state["user_id"] = session["user_id"]
+    st.session_state["username"] = session["username"]
+
+
+def logout():
+    st.session_state["_auth_command"] = {"action": "logout", "id": secrets.token_hex(8)}
+    st.rerun()
+
 
 def render_login_ui():
-    conn = get_conn()
-    cur = conn.cursor()
-
     st.sidebar.header("👤 Account")
-
     tab_login, tab_register = st.sidebar.tabs(["Login", "Register"])
 
-    # ---- Login ----
     with tab_login:
-        with st.form("login_form"):
+        with st.form("login_form", clear_on_submit=True):
             username = st.text_input("Username")
             password = st.text_input("Password", type="password")
             submit = st.form_submit_button("Login")
 
         if submit:
-            cur.execute("SELECT id, password_hash FROM users WHERE username=?", (username,))
-            row = cur.fetchone()
+            try:
+                response = requests.post(
+                    f"{API_URL}/auth/login", json={"username": username, "password": password}, timeout=5,
+                )
+                if response.status_code == 401:
+                    st.sidebar.error("Invalid username or password.")
+                else:
+                    response.raise_for_status()
+                    st.session_state["_auth_command"] = {
+                        "action": "login", "id": secrets.token_hex(8), "grant": response.json()["grant"],
+                    }
+                    st.rerun()
+            except requests.RequestException:
+                st.sidebar.error("Could not reach the login service. Please try again.")
 
-            if row and _verify_password(password, row[1]):
-                st.session_state["user_id"] = row[0]
-                st.session_state["username"] = username
-                _save_session(row[0], username)
-                st.sidebar.success("Logged in successfully!")
-                st.rerun()
-            else:
-                st.sidebar.error("Invalid username or password.")
-
-    # ---- Register ----
     with tab_register:
         with st.form("register_form"):
             new_user = st.text_input("New Username")
@@ -87,13 +101,12 @@ def render_login_ui():
 
         if submit_reg:
             try:
-                cur.execute(
-                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                    (new_user, _hash_password(new_pass))
-                )
-                conn.commit()
-                st.sidebar.success("Registration successful!")
-            except Exception:
+                with closing(get_conn()) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                        (new_user, hashlib.sha256(new_pass.encode()).hexdigest()),
+                    )
+            except sqlite3.IntegrityError:
                 st.sidebar.error("Username already exists.")
-
-
+            else:
+                st.sidebar.success("Registration successful!")

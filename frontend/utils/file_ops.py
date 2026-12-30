@@ -1,7 +1,7 @@
 import os
 import requests
 
-API_URL = os.genenv("API_URL", "http://localhost:8000").rstrip("/")
+API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
 
 
 def upload_code_api(user_id, project_id, cf, override_name=None):
@@ -16,10 +16,20 @@ def upload_code_api(user_id, project_id, cf, override_name=None):
         "override_name": filename,
     }
 
-    r= requests.post(f"{API_URL}/uploda_code", files=files, data=data, timeout=60)
+    r= requests.post(f"{API_URL}/upload_code", files=files, data=data, timeout=60)
     r.raise_for_status()
     return r.json()
 
+
+
+def delete_file_api(user_id, project_id, file_id):
+    response = requests.post(
+        f"{API_URL}/delete_file",
+        data={"user_id": user_id, "project_id": project_id, "file_id": file_id},
+        timeout=10,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def upload_result_api(user_id, project_id, rf, override_name=None):
